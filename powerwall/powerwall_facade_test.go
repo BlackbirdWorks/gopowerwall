@@ -18,6 +18,7 @@ import (
 
 	"github.com/blackbirdworks/gopowerwall/models"
 	"github.com/blackbirdworks/gopowerwall/powerwall"
+	"github.com/blackbirdworks/gopowerwall/powerwall/proto/tedapi/combined"
 	"github.com/blackbirdworks/gopowerwall/powerwall/proto/teslapower"
 )
 
@@ -1060,6 +1061,197 @@ func TestStatusEdgeCases(t *testing.T) {
 			)
 			require.NoError(t, err)
 			tc.verify(t, t.Context(), pw)
+		})
+	}
+}
+
+func TestPowerwallNetworkStatusAndCalendarHistory(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		run  func(t *testing.T)
+		name string
+	}
+
+	netResp := &combined.CommonAPIGetNetworkingStatusResponse{
+		Wifi: &combined.NetworkInterface{
+			Enabled:     true,
+			ActiveRoute: true,
+			DeviceState: combined.NetworkDeviceState_NETWORK_DEVICE_STATE_READY,
+		},
+	}
+
+	for _, tc := range []testCase{
+		{
+			name: "disconnected Powerwall returns ErrNoClient for NetworkStatus and GetCalendarHistory",
+			run: func(t *testing.T) {
+				t.Helper()
+
+				pw, err := powerwall.New(
+					t.Context(),
+					powerwall.WithHost("127.0.0.1:9"),
+					powerwall.WithPassword("pw"),
+					powerwall.WithCloudMode(false),
+					powerwall.WithRetryModes(false),
+					powerwall.WithCacheFile(filepath.Join(t.TempDir(), "cache")),
+				)
+				require.Error(t, err)
+				require.NotNil(t, pw)
+
+				_, netErr := pw.NetworkStatus(t.Context(), false, false)
+				require.ErrorIs(t, netErr, powerwall.ErrNoClient)
+
+				_, histErr := pw.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, histErr, powerwall.ErrNoClient)
+			},
+		},
+		{
+			name: "local Powerwall returns ErrUnsupported for NetworkStatus and GetCalendarHistory",
+			run: func(t *testing.T) {
+				t.Helper()
+
+				pw := newConnectedFacadePowerwall(t)
+
+				_, netErr := pw.NetworkStatus(t.Context(), false, false)
+				require.ErrorIs(t, netErr, powerwall.ErrUnsupported)
+
+				_, histErr := pw.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, histErr, powerwall.ErrUnsupported)
+			},
+		},
+		{
+			name: "pure TEDAPI Powerwall serves NetworkStatus and rejects GetCalendarHistory",
+			run: func(t *testing.T) {
+				t.Helper()
+
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/tedapi/v1" {
+						b, err := proto.Marshal(&combined.Message{
+							Message: &combined.MessageEnvelope{
+								Payload: &combined.MessageEnvelope_Common{
+									Common: &combined.CommonMessages{
+										Message: &combined.CommonMessages_GetNetworkingStatusResponse{
+											GetNetworkingStatusResponse: netResp,
+										},
+									},
+								},
+							},
+							Tail: &combined.Tail{Value: 1},
+						})
+						assert.NoError(t, err)
+						_, _ = w.Write(b)
+					}
+				}))
+				t.Cleanup(srv.Close)
+
+				pw, err := powerwall.New(
+					t.Context(),
+					powerwall.WithHost(srv.Listener.Addr().String()),
+					powerwall.WithGwPwd("gwpwd"),
+					powerwall.WithCloudMode(false),
+					powerwall.WithCacheFile(filepath.Join(t.TempDir(), "cache")),
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pw.Close(t.Context()) })
+
+				ns, netErr := pw.NetworkStatus(t.Context(), false, false)
+				require.NoError(t, netErr)
+				require.NotNil(t, ns.Wifi)
+				assert.True(t, ns.Wifi.Enabled)
+
+				_, histErr := pw.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, histErr, powerwall.ErrUnsupported)
+			},
+		},
+		{
+			name: "FleetAPI Powerwall serves GetCalendarHistory and rejects NetworkStatus",
+			run: func(t *testing.T) {
+				t.Helper()
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/1/energy_sites/site-1/calendar_history" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"response": map[string]any{"serial_number": "SN-FA"},
+						})
+
+						return
+					}
+					w.WriteHeader(http.StatusNotFound)
+				}))
+				t.Cleanup(srv.Close)
+
+				dir := t.TempDir()
+				cfg := map[string]any{
+					"client_id":     "cid-test",
+					"access_token":  "tok-1",
+					"refresh_token": "ref-1",
+					"expires_at":    time.Now().Add(time.Hour).Unix(),
+					"site_id":       "site-1",
+					"fleet_api_url": srv.URL,
+				}
+				b, err := json.Marshal(cfg)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, ".pypowerwall.fleetapi"), b, 0o600))
+
+				pw, err := powerwall.New(
+					t.Context(),
+					powerwall.WithCloudMode(true),
+					powerwall.WithFleetAPI(true),
+					powerwall.WithAuthPath(dir),
+					powerwall.WithEmail("user@example.com"),
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pw.Close(t.Context()) })
+
+				_, netErr := pw.NetworkStatus(t.Context(), false, false)
+				require.ErrorIs(t, netErr, powerwall.ErrUnsupported)
+
+				hist, histErr := pw.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "day",
+				})
+				require.NoError(t, histErr)
+				assert.Equal(t, "SN-FA", hist["serial_number"])
+			},
+		},
+		{
+			name: "Cloud Powerwall rejects NetworkStatus",
+			run: func(t *testing.T) {
+				t.Helper()
+
+				dir := t.TempDir()
+				authData := map[string]any{
+					"user@example.com": map[string]any{
+						"sso": map[string]any{
+							"access_token":  "tok-1",
+							"refresh_token": "ref-1",
+							"expires_at":    time.Now().Add(time.Hour).Unix(),
+						},
+					},
+				}
+				b, err := json.Marshal(authData)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, ".pypowerwall.auth"), b, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, ".pypowerwall.site"), []byte("site-1"), 0o600))
+
+				pw, err := powerwall.New(
+					t.Context(),
+					powerwall.WithCloudMode(true),
+					powerwall.WithAuthPath(dir),
+					powerwall.WithEmail("user@example.com"),
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = pw.Close(t.Context()) })
+
+				_, netErr := pw.NetworkStatus(t.Context(), false, false)
+				require.ErrorIs(t, netErr, powerwall.ErrUnsupported)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tc.run(t)
 		})
 	}
 }

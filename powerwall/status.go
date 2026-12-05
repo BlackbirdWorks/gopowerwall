@@ -9,6 +9,7 @@ import (
 	"github.com/blackbirdworks/gopowerwall/pkgs/version"
 
 	"github.com/blackbirdworks/gopowerwall/models"
+	"github.com/blackbirdworks/gopowerwall/pkgs/logger"
 	"github.com/blackbirdworks/gopowerwall/pkgs/lookup"
 )
 
@@ -247,4 +248,26 @@ func (p *Powerwall) GetTimeRemaining(ctx context.Context) (time.Duration, error)
 	}
 
 	return time.Duration(*hours * float64(time.Hour)), nil
+}
+
+// NetworkStatus returns the gateway's networking status (Wi-Fi, Ethernet, and
+// cellular interfaces). Read-only; requires a TEDAPI connection (full, hybrid,
+// or v1r mode) and returns [ErrUnsupported] in other modes.
+func (p *Powerwall) NetworkStatus(ctx context.Context, details, force bool) (*models.NetworkStatus, error) {
+	p.mu.RLock()
+	client := p.client
+	ted := p.tedapi
+	tedMode := p.tedapiMode
+	p.mu.RUnlock()
+
+	if client == nil {
+		return nil, ErrNoClient
+	}
+	if ted == nil {
+		logger.Load(ctx).ErrorContext(ctx, "network_status requires a TEDAPI connection", "tedapi_mode", tedMode)
+
+		return nil, ErrUnsupported
+	}
+
+	return ted.GetNetworkStatus(ctx, force, details)
 }

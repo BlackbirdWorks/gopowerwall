@@ -1619,4 +1619,159 @@ func TestCloudAuthenticateBootstrapsFromEnv(t *testing.T) {
 			tc.call(t, c)
 		})
 	}
+
+	type calendarHistoryCase struct {
+		handler http.HandlerFunc
+		call    func(t *testing.T, c *cloud.Client)
+		name    string
+		timeout time.Duration
+	}
+
+	for _, tc := range []calendarHistoryCase{
+		{
+			name:    "calendar_history encodes query params and is uncached",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/1/energy_sites/" + testSiteID + "/calendar_history":
+					q := r.URL.Query()
+					assert.Equal(t, "energy", q.Get("kind"))
+					assert.Equal(t, "lifetime", q.Get("period"))
+					assert.Equal(t, "America/Los_Angeles", q.Get("time_zone"))
+					assert.Equal(t, "2024-05-01T00:00:00-07:00", q.Get("start_date"))
+					assert.Equal(t, "2024-05-02T00:00:00-07:00", q.Get("end_date"))
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"response": map[string]any{
+							"serial_number": "TG123",
+							"time_series":   []any{map[string]any{"solar_energy_exported": 12.5}},
+						},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			call: func(t *testing.T, c *cloud.Client) {
+				t.Helper()
+				query := models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "lifetime",
+					TimeZone: "America/Los_Angeles",
+					Start:    "2024-05-01T00:00:00-07:00",
+					End:      "2024-05-02T00:00:00-07:00",
+				}
+				res1, err := c.GetCalendarHistory(t.Context(), query)
+				require.NoError(t, err)
+				assert.Equal(t, "TG123", res1["serial_number"])
+
+				res2, err := c.GetCalendarHistory(t.Context(), query)
+				require.NoError(t, err)
+				assert.Equal(t, "TG123", res2["serial_number"])
+			},
+		},
+		{
+			name:    "per-call timeout longer than connection timeout succeeds on slow response",
+			timeout: 50 * time.Millisecond,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/1/energy_sites/"+testSiteID+"/calendar_history" {
+					time.Sleep(120 * time.Millisecond)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"response": map[string]any{"ok": true},
+					})
+
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			},
+			call: func(t *testing.T, c *cloud.Client) {
+				t.Helper()
+				res, err := c.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "lifetime",
+					Timeout:  time.Second,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, true, res["ok"])
+			},
+		},
+		{
+			name:    "per-call timeout shorter than connection timeout fails on slow response",
+			timeout: 2 * time.Second,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/1/energy_sites/"+testSiteID+"/calendar_history" {
+					time.Sleep(200 * time.Millisecond)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"response": map[string]any{"ok": true},
+					})
+
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			},
+			call: func(t *testing.T, c *cloud.Client) {
+				t.Helper()
+				_, err := c.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "day",
+					Timeout:  30 * time.Millisecond,
+				})
+				require.Error(t, err)
+			},
+		},
+		{
+			name:    "404 recovers stale site and retries calendar_history",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/1/energy_sites/" + testSiteID + "/calendar_history":
+					w.WriteHeader(http.StatusNotFound)
+				case "/api/1/products":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"response": []map[string]any{
+							{"energy_site_id": 9999, "site_name": "Recovered Site"},
+						},
+					})
+				case "/api/1/energy_sites/9999/calendar_history":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"response": map[string]any{"recovered": true},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			},
+			call: func(t *testing.T, c *cloud.Client) {
+				t.Helper()
+				res, err := c.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.NoError(t, err)
+				assert.Equal(t, true, res["recovered"])
+			},
+		},
+		{
+			name:    "missing response field returns ErrFieldMissing",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/1/energy_sites/"+testSiteID+"/calendar_history" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"unexpected": true})
+
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			},
+			call: func(t *testing.T, c *cloud.Client) {
+				t.Helper()
+				_, err := c.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, err, models.ErrFieldMissing)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := newCloudTestServer(t, tc.handler)
+			withRedirectedDefaultTransport(t, addr)
+			dir := t.TempDir()
+			writeAuthFile(t, dir, testEmail, "tok-1")
+			writeSiteFile(t, dir)
+			c := cloud.New(testEmail, testCacheTTL, tc.timeout, "", dir)
+			require.NoError(t, c.Authenticate(t.Context()))
+			tc.call(t, c)
+		})
+	}
 }
