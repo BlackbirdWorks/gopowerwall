@@ -201,6 +201,11 @@ optional fields are omitted when unknown and times are UTC.
 - Otherwise `active:false, kind:"none"`. `grid_charging` is a live-power heuristic on its own and
   never makes an event active.
 
+Mode and reserve are read from `site_info`, not the proxy's defaulting `/api/operation` view. If a
+signal needed to rule an event out (site info, or the TEDAPI events when TEDAPI is enabled) cannot
+be read, the endpoint returns an error rather than `none`; a positive result from a signal that
+was read is still returned. A missing solar, battery, grid, SOE, reserve or mode value never infers.
+
 The result is cached for 30 seconds; an unavailable upstream returns `{"error": ...}` with HTTP
 504 (501 for a local-only connection), never `none`.
 

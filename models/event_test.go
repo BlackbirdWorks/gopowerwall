@@ -237,17 +237,76 @@ func TestDeriveEventUnknownSignalDoesNotInfer(t *testing.T) {
 		"no storm":   func(s *models.EventSignals) { s.StormModeActive = nil },
 		"no battery": func(s *models.EventSignals) { s.BatteryPowerW = nil },
 		"no grid":    func(s *models.EventSignals) { s.GridPowerW = nil },
+		"no solar":   func(s *models.EventSignals) { s.SolarPowerW = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			sig := models.EventSignals{
-				Source: "cloud", RealMode: "self_consumption", StormModeActive: new(false),
-				BatteryPowerW: new(-9000.0), GridPowerW: new(9000.0), SOEPercent: new(50.0), ReservePercent: new(20.0),
+				Source:          "cloud",
+				RealMode:        "self_consumption",
+				StormModeActive: new(false),
+				BatteryPowerW: new(
+					-9000.0,
+				),
+				GridPowerW:     new(9000.0),
+				SolarPowerW:    new(0.0),
+				SOEPercent:     new(50.0),
+				ReservePercent: new(20.0),
 			}
 			require.True(t, models.DeriveEvent(sig).Active)
 			drop(&sig)
 			assert.False(t, models.DeriveEvent(sig).Active)
+		})
+	}
+}
+
+func TestResolveEvent(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		want    models.EventKind
+		in      models.EventSignals
+		wantErr bool
+	}{
+		{
+			name: "complete negative is none",
+			in:   models.EventSignals{Source: "cloud", StormModeActive: new(false), RealMode: "self_consumption"},
+			want: models.EventKindNone,
+		},
+		{
+			name:    "mode unreadable: cannot rule out backup",
+			in:      models.EventSignals{Source: "cloud", StormModeActive: new(false), Incomplete: true},
+			wantErr: true,
+		},
+		{
+			name:    "tedapi events unreadable: cannot rule out a manual event",
+			in:      models.EventSignals{Source: "tedapi", RealMode: "self_consumption", Incomplete: true},
+			wantErr: true,
+		},
+		{
+			name: "storm watch still reported when mode is unreadable",
+			in:   models.EventSignals{Source: "cloud", StormModeActive: new(true), Incomplete: true},
+			want: models.EventKindStormWatch,
+		},
+		{
+			name: "tedapi event still reported when the operation read failed",
+			in:   models.EventSignals{Source: "tedapi", TEDAPIBackupEvents: 1, Incomplete: true},
+			want: models.EventKindBackup,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ev, err := models.ResolveEvent(tc.in)
+			if tc.wantErr {
+				require.ErrorIs(t, err, models.ErrEventIncomplete)
+
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, ev.Kind)
 		})
 	}
 }

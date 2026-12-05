@@ -16,8 +16,6 @@ import (
 // cloud is rate limited and a storm watch changes on a scale of minutes.
 const eventCacheTTL = 30 * time.Second
 
-var errEventNoData = errors.New("no event data available from the upstream")
-
 var errEventUnsupported = errors.New("event detection needs a cloud, FleetAPI or TEDAPI connection")
 
 type eventCache struct {
@@ -82,7 +80,10 @@ func (s *Server) eventBody(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	sig.PreviouslyInferred = s.event.inferred
-	ev := models.DeriveEvent(sig)
+	ev, err := models.ResolveEvent(sig)
+	if err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(ev)
 	if err != nil {
 		return nil, err
@@ -93,60 +94,86 @@ func (s *Server) eventBody(ctx context.Context) ([]byte, error) {
 	return body, nil
 }
 
-// eventSignals gathers the observations behind /event. It fails when no
-// primary signal could be read, so an outage is never reported as "none".
+// siteInfo is the part of Tesla's energy_site site_info payload that /event
+// reads. Unlike the proxy's /api/operation view it keeps missing fields
+// missing instead of substituting defaults.
+type siteInfo struct {
+	Response struct {
+		BackupReservePercent *float64 `json:"backup_reserve_percent"`
+		DefaultRealMode      string   `json:"default_real_mode"`
+	} `json:"response"`
+}
+
+// eventSignals gathers the observations behind /event. It fails when the
+// primary signal could not be read, so an outage is never reported as
+// "none"; signals that are needed only to rule an event out set Incomplete.
 func (s *Server) eventSignals(ctx context.Context) (models.EventSignals, error) {
 	var sig models.EventSignals
-	var live any
-	var liveErr error
 	switch {
 	case s.PW.IsCloud():
 		sig.Source = models.EventSourceCloud
-		live, liveErr = s.PW.GetCloudPower(ctx)
 	case s.PW.IsFleetAPI():
 		sig.Source = models.EventSourceFleetAPI
-		live, liveErr = s.PW.GetFleetAPIStatus(ctx)
 	case s.PW.IsTEDAPI():
 		sig.Source = models.EventSourceTEDAPI
 	default:
 		return sig, errEventUnsupported
 	}
 
-	readOK := false
-	if sig.Source != models.EventSourceTEDAPI {
-		if liveErr != nil {
-			return sig, fmt.Errorf("live status unavailable: %w", liveErr)
-		}
-		ls, err := decodeVia[liveStatus](live)
+	if sig.Source == models.EventSourceTEDAPI {
+		op, err := s.PW.Operation(ctx)
 		if err != nil {
-			return sig, fmt.Errorf("live status unreadable: %w", err)
+			sig.Incomplete = true
+		} else {
+			sig.RealMode = op.RealMode
+			sig.ReservePercent = op.BackupReservePercent
 		}
-		sig.StormModeActive = ls.Response.StormModeActive
-		sig.BatteryPowerW = ls.Response.BatteryPower
-		sig.GridPowerW = ls.Response.GridPower
-		sig.SolarPowerW = ls.Response.SolarPower
-		sig.SOEPercent = ls.Response.PercentCharged
-		readOK = true
-	}
-
-	if op, err := s.PW.Operation(ctx); err == nil {
-		sig.RealMode = op.RealMode
-		sig.ReservePercent = op.BackupReservePercent
-		readOK = true
+	} else if err := s.cloudSignals(ctx, &sig); err != nil {
+		return sig, err
 	}
 
 	if s.PW.IsTEDAPI() {
-		if n, ok := s.tedapiBackupEventCount(ctx); ok {
-			sig.TEDAPIBackupEvents = n
-			readOK = true
-		}
-	}
-
-	if !readOK {
-		return sig, errEventNoData
+		n, ok := s.tedapiBackupEventCount(ctx)
+		sig.TEDAPIBackupEvents = n
+		sig.Incomplete = sig.Incomplete || !ok
 	}
 
 	return sig, nil
+}
+
+// cloudSignals reads live_status (required) and site_info (mode and reserve)
+// for the cloud and FleetAPI sources.
+func (s *Server) cloudSignals(ctx context.Context, sig *models.EventSignals) error {
+	var live, cfg any
+	var liveErr, cfgErr error
+	if sig.Source == models.EventSourceFleetAPI {
+		live, liveErr = s.PW.GetFleetAPIStatus(ctx)
+		cfg, cfgErr = s.PW.GetFleetAPIInfo(ctx)
+	} else {
+		live, liveErr = s.PW.GetCloudPower(ctx)
+		cfg, cfgErr = s.PW.GetCloudConfig(ctx)
+	}
+	if liveErr != nil {
+		return fmt.Errorf("live status unavailable: %w", liveErr)
+	}
+	ls, err := decodeVia[liveStatus](live)
+	if err != nil {
+		return fmt.Errorf("live status unreadable: %w", err)
+	}
+	sig.StormModeActive = ls.Response.StormModeActive
+	sig.BatteryPowerW = ls.Response.BatteryPower
+	sig.GridPowerW = ls.Response.GridPower
+	sig.SolarPowerW = ls.Response.SolarPower
+	sig.SOEPercent = ls.Response.PercentCharged
+
+	si, decErr := decodeVia[siteInfo](cfg)
+	sig.Incomplete = cfgErr != nil || decErr != nil || si.Response.DefaultRealMode == ""
+	if !sig.Incomplete {
+		sig.RealMode = si.Response.DefaultRealMode
+		sig.ReservePercent = si.Response.BackupReservePercent
+	}
+
+	return nil
 }
 
 // tedapiBackupEventCount returns the number of TEDAPI backup events, counting

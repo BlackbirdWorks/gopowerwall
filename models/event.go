@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"errors"
+	"time"
+)
 
 // EventKind classifies the storm-watch or backup event in effect at a site.
 type EventKind string
@@ -70,6 +73,10 @@ type Event struct {
 	Active bool `json:"active"`
 }
 
+// ErrEventIncomplete means a signal needed to rule an event out could not be
+// read, so "no event" cannot be reported.
+var ErrEventIncomplete = errors.New("event state indeterminate: a required signal is unavailable")
+
 // EventSignals are the raw observations [DeriveEvent] combines. Pointer
 // fields are nil when the source did not report the value.
 type EventSignals struct {
@@ -92,6 +99,9 @@ type EventSignals struct {
 	Source string
 	// RealMode is the operation mode from the operation endpoint.
 	RealMode string
+	// Incomplete is true when a signal needed for a conclusive "none" could
+	// not be read (for example the operation mode or the TEDAPI events).
+	Incomplete bool
 	// PreviouslyInferred is true when the previous result was an inferred
 	// event; it makes the inference sticky (hysteresis).
 	PreviouslyInferred bool
@@ -109,7 +119,8 @@ type EventSignals struct {
 // inactive, the battery charges at least 1 kW above solar while the site
 // imports, and the state of energy is more than 2 points above the reserve.
 // Once inferred, the event stays active while charging stays 300 W above
-// solar. The inference is a heuristic and cannot know the end time or target.
+// solar and the state of energy stays above the reserve margin. The inference is a heuristic and
+// cannot know the end time or target.
 // Everything else is kind "none".
 func DeriveEvent(in EventSignals) Event {
 	ev := Event{
@@ -143,6 +154,18 @@ func DeriveEvent(in EventSignals) Event {
 	return ev
 }
 
+// ResolveEvent is [DeriveEvent] that refuses to report "none" when the
+// signals are [EventSignals.Incomplete]; a positive result that rests on a
+// successful signal is still returned.
+func ResolveEvent(in EventSignals) (Event, error) {
+	ev := DeriveEvent(in)
+	if !ev.Active && in.Incomplete {
+		return ev, ErrEventIncomplete
+	}
+
+	return ev, nil
+}
+
 func gridCharging(in EventSignals) *bool {
 	if in.BatteryPowerW == nil || in.GridPowerW == nil {
 		return nil
@@ -167,10 +190,10 @@ func inferManualBackup(in EventSignals) bool {
 	if *in.SOEPercent <= *in.ReservePercent+inferSOEMarginPercent || *in.GridPowerW <= 0 {
 		return false
 	}
-	solar := 0.0
-	if in.SolarPowerW != nil {
-		solar = *in.SolarPowerW
+	if in.SolarPowerW == nil {
+		return false
 	}
+	solar := *in.SolarPowerW
 	charge := -*in.BatteryPowerW
 	if in.PreviouslyInferred {
 		return charge-solar >= inferStayMarginW
