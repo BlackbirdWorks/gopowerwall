@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -74,6 +75,7 @@ const (
 
 	wifiV1rReadyTTL = 60 * time.Second
 	nativeFailRetry = 300 * time.Second
+	lanTripAfter    = 3
 )
 
 // Client connects to the Tesla TEDAPI interface over WiFi or LAN.
@@ -96,6 +98,7 @@ type Client struct {
 	authMode              models.AuthMode
 	configHash            []byte
 	poolMaxSize           int
+	lanFailCount          int
 	configTTL             time.Duration
 	timeout               time.Duration
 	mu                    sync.Mutex
@@ -175,7 +178,57 @@ func (c *Client) SetLANFailed(failed bool) {
 	defer c.mu.Unlock()
 	c.lanFailed = failed
 	if !failed {
+		c.lanFailCount = 0
 		c.wifiV1rReadyUntil = time.Time{}
+	}
+}
+
+// LANFailCount returns the consecutive non-request-fault LAN v1r failure count.
+func (c *Client) LANFailCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.lanFailCount
+}
+
+func (c *Client) isPrimaryLANTransport(transport *TEDAPIv1r) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return transport != nil && transport == c.v1r
+}
+
+// recordLANResult updates the LAN->WiFi failover counter. A nil error resets
+// the count; a request-level fault (models.ErrRequestFault) means the gateway
+// answered and refused one request, so it neither increments nor resets the
+// count. Other errors increment the count and trip failover after lanTripAfter
+// consecutive failures when a WiFi v1r fallback is configured.
+func (c *Client) recordLANResult(ctx context.Context, err error) {
+	if errors.Is(err, models.ErrRequestFault) {
+		return
+	}
+
+	c.mu.Lock()
+	if err == nil {
+		c.lanFailCount = 0
+		c.mu.Unlock()
+
+		return
+	}
+	c.lanFailCount++
+	tripped := c.failover && c.wifiV1r != nil && !c.lanFailed && c.lanFailCount >= lanTripAfter
+	if tripped {
+		c.lanFailed = true
+	}
+	failCount := c.lanFailCount
+	c.mu.Unlock()
+
+	if tripped {
+		logger.Load(ctx).WarnContext(
+			ctx,
+			"v1r: LAN failed repeatedly — failing over to signed WiFi v1r",
+			"failures", failCount,
+		)
 	}
 }
 
@@ -288,6 +341,7 @@ func (c *Client) connectV1r(
 			c.mu.Lock()
 			c.din = din
 			c.lanFailed = false
+			c.lanFailCount = 0
 			c.wifiV1rReadyUntil = time.Time{}
 			c.mu.Unlock()
 
@@ -415,6 +469,9 @@ func (c *Client) readV1rConfigFrom(ctx context.Context, transport *TEDAPIv1r, di
 	}
 	wireBytes, _ := proto.Marshal(msg.GetMessage())
 	respBytes, err := transport.PostV1r(ctx, wireBytes, din)
+	if c.isPrimaryLANTransport(transport) {
+		c.recordLANResult(ctx, err)
+	}
 	if err != nil || len(respBytes) == 0 {
 		return nil
 	}
@@ -961,6 +1018,18 @@ func (p *PyPowerwallTEDAPI) GetDeviceController(ctx context.Context, force ...bo
 	}
 
 	return p.client.GetDeviceController(ctx, f)
+}
+
+// GetNetworkStatus fetches and returns the gateway's networking status.
+func (p *PyPowerwallTEDAPI) GetNetworkStatus(
+	ctx context.Context,
+	force, details bool,
+) (*models.NetworkStatus, error) {
+	if p.client == nil {
+		return nil, models.ErrNoClient
+	}
+
+	return p.client.GetNetworkStatus(ctx, force, details)
 }
 
 func (p *PyPowerwallTEDAPI) initAPIMaps() {

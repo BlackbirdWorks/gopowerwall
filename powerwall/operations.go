@@ -519,3 +519,40 @@ func (p *Powerwall) ResumeBatteryOperation(ctx context.Context) (models.BatteryR
 
 	return models.BatteryResumeResult{}, ErrUnsupported
 }
+
+// GetCalendarHistory returns site energy history (energy, power, soe, backup,
+// self_consumption, time_of_use_energy, or savings) from Tesla Cloud or
+// FleetAPI. Only [ModeCloud] and [ModeFleetAPI] support this; other modes
+// return [ErrUnsupported].
+func (p *Powerwall) GetCalendarHistory(
+	ctx context.Context,
+	query models.CalendarHistoryQuery,
+) (map[string]any, error) {
+	p.mu.RLock()
+	mode := p.mode
+	client := p.client
+	cloudClient := p.cloud
+	fleetClient := p.fleetapi
+	p.mu.RUnlock()
+
+	if client == nil {
+		return nil, ErrNoClient
+	}
+
+	switch mode {
+	case ModeCloud:
+		if cloudClient != nil {
+			return cloudClient.GetCalendarHistory(ctx, query)
+		}
+
+		return nil, ErrNoClient
+	case ModeFleetAPI:
+		if fleetClient != nil {
+			return fleetClient.GetCalendarHistory(ctx, query)
+		}
+
+		return nil, ErrNoClient
+	default:
+		return nil, ErrUnsupported
+	}
+}

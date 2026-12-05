@@ -54,9 +54,9 @@ func TestConstants(t *testing.T) {
 
 	for _, tc := range []testCase{
 		{name: "library version", got: version.Version, want: "0.12.0"},
-		{name: "proxy build tag", got: version.Build, want: "t115"},
-		{name: "upstream version", got: version.UpstreamVersion, want: "0.25.0"},
-		{name: "upstream commit", got: version.UpstreamCommit, want: "31214d0ff8b265dc972440583c8e0c84823389f3"},
+		{name: "proxy build tag", got: version.Build, want: "t117"},
+		{name: "upstream version", got: version.UpstreamVersion, want: "0.27.0"},
+		{name: "upstream commit", got: version.UpstreamCommit, want: "193f44c121fb2e6bc23edf50c81f28e07e99aeda"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

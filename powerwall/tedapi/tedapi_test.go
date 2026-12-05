@@ -2845,3 +2845,125 @@ func TestClientGetNativeStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestV1rLANFailoverRequestFaults(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		run  func(t *testing.T, c *tedapi.Client, mode *atomic.Int32)
+		name string
+	}
+
+	const (
+		modeOK           = int32(0)
+		modeRequestFault = int32(1)
+		modeKeyFault     = int32(2)
+	)
+
+	statusEnv := &combined.MessageEnvelope{
+		Payload: &combined.MessageEnvelope_Common{
+			Common: &combined.CommonMessages{
+				Message: &combined.CommonMessages_GetNetworkingStatusResponse{
+					GetNetworkingStatusResponse: &combined.CommonAPIGetNetworkingStatusResponse{},
+				},
+			},
+		},
+	}
+
+	for _, tc := range []testCase{
+		{
+			name: "repeated request faults never trip LAN failover",
+			run: func(t *testing.T, c *tedapi.Client, mode *atomic.Int32) {
+				t.Helper()
+				mode.Store(modeRequestFault)
+				for range 6 {
+					_, err := c.GetNetworkStatus(t.Context(), true, false)
+					require.ErrorIs(t, err, models.ErrRequestFault)
+				}
+				assert.False(t, c.IsLANFailed())
+				assert.Equal(t, 0, c.LANFailCount())
+			},
+		},
+		{
+			name: "request fault does not reset existing failure count",
+			run: func(t *testing.T, c *tedapi.Client, mode *atomic.Int32) {
+				t.Helper()
+				mode.Store(modeKeyFault)
+				for range 2 {
+					_, err := c.GetNetworkStatus(t.Context(), true, false)
+					require.Error(t, err)
+				}
+				assert.Equal(t, 2, c.LANFailCount())
+				assert.False(t, c.IsLANFailed())
+
+				// A request fault in between must not reset the count back to 0.
+				mode.Store(modeRequestFault)
+				_, err := c.GetNetworkStatus(t.Context(), true, false)
+				require.ErrorIs(t, err, models.ErrRequestFault)
+				assert.Equal(t, 2, c.LANFailCount())
+				assert.False(t, c.IsLANFailed())
+
+				// One more non-request failure reaches lanTripAfter (3) and trips failover.
+				mode.Store(modeKeyFault)
+				_, err = c.GetNetworkStatus(t.Context(), true, false)
+				require.Error(t, err)
+				assert.Equal(t, 3, c.LANFailCount())
+				assert.True(t, c.IsLANFailed())
+			},
+		},
+		{
+			name: "successful call resets failure count",
+			run: func(t *testing.T, c *tedapi.Client, mode *atomic.Int32) {
+				t.Helper()
+				mode.Store(modeKeyFault)
+				for range 2 {
+					_, err := c.GetNetworkStatus(t.Context(), true, false)
+					require.Error(t, err)
+				}
+				assert.Equal(t, 2, c.LANFailCount())
+
+				mode.Store(modeOK)
+				ns, err := c.GetNetworkStatus(t.Context(), true, false)
+				require.NoError(t, err)
+				require.NotNil(t, ns)
+				assert.Equal(t, 0, c.LANFailCount())
+				assert.False(t, c.IsLANFailed())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mode atomic.Int32
+			handler := func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/login/Basic":
+					_, _ = w.Write([]byte(`{"token":"tok"}`))
+				case "/tedapi/din":
+					_, _ = w.Write([]byte("din-1"))
+				case "/tedapi/v1r":
+					readRoutableEnvelope(t, r)
+					switch mode.Load() {
+					case modeRequestFault:
+						writeRoutableFault(t, w, combined.MessageFault_E_MESSAGEFAULT_ERROR_TIMEOUT)
+					case modeKeyFault:
+						writeRoutableFault(t, w, combined.MessageFault_E_MESSAGEFAULT_ERROR_INVALID_SIGNATURE)
+					default:
+						writeRoutableEnvelope(t, w, statusEnv)
+					}
+				}
+			}
+			srv := newTLSServer(t, handler)
+			host := hostOf(srv)
+			v1r := newV1r(t, host)
+			wifiV1r := newV1r(t, host)
+			c := newLegacyClient(host)
+			c.SetV1rTransport(v1r)
+			c.SetWiFiV1rTransport(wifiV1r)
+			c.SetFailover(true, true)
+			t.Cleanup(c.Close)
+
+			tc.run(t, c, &mode)
+		})
+	}
+}

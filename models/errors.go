@@ -96,6 +96,15 @@ var (
 	// ErrInvalidBatteryDispatch indicates invalid battery dispatch parameters
 	// (non-finite power_watts or duration_seconds outside 1..86400).
 	ErrInvalidBatteryDispatch = errors.New("invalid battery dispatch parameters")
+
+	// ErrRequestFault indicates the gateway answered a signed v1r request with a
+	// request-level fault (busy, timeout, invalid/unsupported command, decoding,
+	// internal, or bad parameter) rather than a transport/LAN outage or key fault.
+	ErrRequestFault = errors.New("v1r request-level fault from gateway")
+
+	// ErrAuthNotVerified indicates the v1r RSA key is registered on the gateway
+	// but has not yet been physically verified (PENDING_VERIFICATION).
+	ErrAuthNotVerified = errors.New("v1r RSA key is registered but not yet verified by gateway")
 )
 
 // InvalidConfigError provides details about an invalid configuration parameter.

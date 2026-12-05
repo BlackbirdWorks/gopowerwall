@@ -1038,10 +1038,12 @@ func TestV1rDispatchAndResumeBattery(t *testing.T) {
 	commonErrEnv := &combined.MessageEnvelope{
 		Payload: &combined.MessageEnvelope_Common{
 			Common: &combined.CommonMessages{
-				ErrorResponse: &combined.CommonAPIErrorResponse{
-					Status: &combined.CommandStatus{
-						Code:    12,
-						Message: "rejected by gateway",
+				Message: &combined.CommonMessages_ErrorResponse{
+					ErrorResponse: &combined.CommonAPIErrorResponse{
+						Status: &combined.CommandStatus{
+							Code:    12,
+							Message: "rejected by gateway",
+						},
 					},
 				},
 			},
@@ -1291,6 +1293,221 @@ func TestSendIslandMode(t *testing.T) {
 			assert.Equal(t, tc.mode, res["mode"])
 			assert.Equal(t, tc.force, res["force"])
 			assert.Equal(t, tc.wantResult, res["result"])
+		})
+	}
+}
+
+func TestV1rIsRequestFault(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		name  string
+		fault combined.MessageFault_E
+		want  bool
+	}
+
+	for _, tc := range []testCase{
+		{
+			name:  "BUSY is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_BUSY,
+			want:  true,
+		},
+		{
+			name:  "TIMEOUT is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_TIMEOUT,
+			want:  true,
+		},
+		{
+			name:  "INVALID_COMMAND is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_INVALID_COMMAND,
+			want:  true,
+		},
+		{
+			name:  "DECODING is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_DECODING,
+			want:  true,
+		},
+		{
+			name:  "INTERNAL is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_INTERNAL,
+			want:  true,
+		},
+		{
+			name:  "BAD_PARAMETER is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_BAD_PARAMETER,
+			want:  true,
+		},
+		{
+			name:  "REMOTE_SERVICE_REQUEST_NOT_SUPPORTED is request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_REMOTE_SERVICE_REQUEST_NOT_SUPPORTED,
+			want:  true,
+		},
+		{
+			name:  "NONE is not request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_NONE,
+			want:  false,
+		},
+		{
+			name:  "UNKNOWN_KEY_ID is not request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_UNKNOWN_KEY_ID,
+			want:  false,
+		},
+		{
+			name:  "INVALID_SIGNATURE is not request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_INVALID_SIGNATURE,
+			want:  false,
+		},
+		{
+			name:  "TIME_EXPIRED is not request fault",
+			fault: combined.MessageFault_E_MESSAGEFAULT_ERROR_TIME_EXPIRED,
+			want:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tc.want, tedapi.IsRequestFault(tc.fault))
+		})
+	}
+}
+
+func TestV1rPostV1rReplyHandling(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		buildResp func(t *testing.T) []byte
+		name      string
+		wantErrIs []error
+		wantErr   bool
+	}
+
+	for _, tc := range []testCase{
+		{
+			name: "plain-text authorization not verified returns ErrAuthNotVerified",
+			buildResp: func(t *testing.T) []byte {
+				t.Helper()
+				b, err := proto.Marshal(&combined.RoutableMessage{
+					Payload: &combined.RoutableMessage_ProtobufMessageAsBytes{
+						ProtobufMessageAsBytes: []byte("v1r: client authorization not verified"),
+					},
+				})
+				require.NoError(t, err)
+
+				return b
+			},
+			wantErr:   true,
+			wantErrIs: []error{models.ErrLogin, models.ErrAuthNotVerified},
+		},
+		{
+			name: "valid protobuf payload whose WiFi SSID contains authorization not verified succeeds",
+			buildResp: func(t *testing.T) []byte {
+				t.Helper()
+				envBytes, err := proto.Marshal(&combined.MessageEnvelope{
+					Payload: &combined.MessageEnvelope_Common{
+						Common: &combined.CommonMessages{
+							Message: &combined.CommonMessages_GetNetworkingStatusResponse{
+								GetNetworkingStatusResponse: &combined.CommonAPIGetNetworkingStatusResponse{
+									WifiConfig: &combined.WifiConfig{
+										Ssid:         "authorization not verified",
+										SecurityType: combined.WifiNetworkSecurityType_WIFI_NETWORK_SECURITY_TYPE_WPA2_PERSONAL,
+									},
+								},
+							},
+						},
+					},
+				})
+				require.NoError(t, err)
+				b, err := proto.Marshal(&combined.RoutableMessage{
+					Payload: &combined.RoutableMessage_ProtobufMessageAsBytes{
+						ProtobufMessageAsBytes: envBytes,
+					},
+				})
+				require.NoError(t, err)
+
+				return b
+			},
+			wantErr: false,
+		},
+		{
+			name: "authorization not verified in envelope outside payload returns ErrAuthNotVerified",
+			buildResp: func(t *testing.T) []byte {
+				t.Helper()
+				envBytes, err := proto.Marshal(&combined.MessageEnvelope{})
+				require.NoError(t, err)
+				b, err := proto.Marshal(&combined.RoutableMessage{
+					Uuid: []byte("authorization not verified"),
+					Payload: &combined.RoutableMessage_ProtobufMessageAsBytes{
+						ProtobufMessageAsBytes: envBytes,
+					},
+				})
+				require.NoError(t, err)
+
+				return b
+			},
+			wantErr:   true,
+			wantErrIs: []error{models.ErrLogin, models.ErrAuthNotVerified},
+		},
+		{
+			name: "request fault matches both ErrMessageFault and ErrRequestFault",
+			buildResp: func(t *testing.T) []byte {
+				t.Helper()
+				b, err := proto.Marshal(&combined.RoutableMessage{
+					SignedMessageStatus: &combined.MessageStatus{
+						MessageFault: combined.MessageFault_E_MESSAGEFAULT_ERROR_TIMEOUT,
+					},
+				})
+				require.NoError(t, err)
+
+				return b
+			},
+			wantErr:   true,
+			wantErrIs: []error{models.ErrMessageFault, models.ErrRequestFault},
+		},
+		{
+			name: "signature fault matches ErrMessageFault and not ErrRequestFault",
+			buildResp: func(t *testing.T) []byte {
+				t.Helper()
+				b, err := proto.Marshal(&combined.RoutableMessage{
+					SignedMessageStatus: &combined.MessageStatus{
+						MessageFault: combined.MessageFault_E_MESSAGEFAULT_ERROR_INVALID_SIGNATURE,
+					},
+				})
+				require.NoError(t, err)
+
+				return b
+			},
+			wantErr:   true,
+			wantErrIs: []error{models.ErrMessageFault},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			respBytes := tc.buildResp(t)
+			srv := newTLSServer(t, func(w http.ResponseWriter, r *http.Request) {
+				readRoutableEnvelope(t, r)
+				_, _ = w.Write(respBytes)
+			})
+			v := newV1r(t, srv.Listener.Addr().String())
+			reqBytes, marshalErr := proto.Marshal(&combined.MessageEnvelope{
+				Sender: &combined.Participant{Id: &combined.Participant_Din{Din: "req"}},
+			})
+			require.NoError(t, marshalErr)
+
+			out, err := v.PostV1r(t.Context(), reqBytes, "din1")
+			if !tc.wantErr {
+				require.NoError(t, err)
+				assert.NotEmpty(t, out)
+
+				return
+			}
+			require.Error(t, err)
+			for _, target := range tc.wantErrIs {
+				require.ErrorIs(t, err, target)
+			}
+			if tc.name == "signature fault matches ErrMessageFault and not ErrRequestFault" {
+				assert.NotErrorIs(t, err, models.ErrRequestFault)
+			}
 		})
 	}
 }

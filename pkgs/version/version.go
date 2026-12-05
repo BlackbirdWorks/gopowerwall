@@ -11,12 +11,12 @@ const (
 	// Version is the library semantic version.
 	Version = "0.12.0"
 	// Build is the proxy build tag.
-	Build = "t115"
+	Build = "t117"
 
 	// UpstreamVersion is the upstream pypowerwall release version tracked for parity.
-	UpstreamVersion = "0.25.0"
+	UpstreamVersion = "0.27.0"
 	// UpstreamCommit is the git commit hash of jasonacox/pypowerwall tracked for parity.
-	UpstreamCommit = "31214d0ff8b265dc972440583c8e0c84823389f3"
+	UpstreamCommit = "193f44c121fb2e6bc23edf50c81f28e07e99aeda"
 
 	VersionMajor = 0
 	VersionMinor = 12

@@ -1155,6 +1155,95 @@ func (f *Client) GetLiveStatus(ctx context.Context, force ...bool) (any, error) 
 	return f.getSiteData(ctx, forced)
 }
 
+// GetCalendarHistory fetches site energy history (calendar_history) from FleetAPI
+// with an optional per-call timeout override via query.Timeout. Always a live
+// request (skips cache and singleflight coalescing).
+func (f *Client) GetCalendarHistory(
+	ctx context.Context,
+	query models.CalendarHistoryQuery,
+) (map[string]any, error) {
+	return f.GetHistory(ctx, "calendar_history", query)
+}
+
+// GetHistory fetches site energy history (historyType defaults to "history")
+// from FleetAPI with an optional per-call timeout override via query.Timeout.
+// Always a live request (skips cache and singleflight coalescing).
+func (f *Client) GetHistory(
+	ctx context.Context,
+	historyType string,
+	query models.CalendarHistoryQuery,
+) (map[string]any, error) {
+	if historyType == "" {
+		historyType = "history"
+	}
+
+	f.mu.Lock()
+	siteID := f.siteID
+	baseURL := f.baseURL
+	baseClient := f.client
+	f.mu.Unlock()
+
+	if siteID == "" || baseClient == nil {
+		return nil, models.ErrNoClient
+	}
+	if f.RateBackoffRemaining() > 0 {
+		logger.Load(ctx).DebugContext(ctx, "FleetAPI backoff window active - failing fast", "key", historyType)
+
+		return nil, models.ErrRateLimited
+	}
+
+	encoded := oauthclient.EncodeHistoryQuery(query)
+	endpoint := fmt.Sprintf("%s/api/1/energy_sites/%s/%s", baseURL, siteID, historyType)
+	if encoded != "" {
+		endpoint += "?" + encoded
+	}
+
+	httpClient := oauthclient.ClientWithTimeout(baseClient, query.Timeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	bodyBytes, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return nil, readErr
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		delay := parseRetryAfter(resp, bodyBytes)
+		f.armBackoff(delay)
+		logger.Load(ctx).WarnContext(
+			ctx,
+			"FleetAPI rate limited - backing off all requests",
+			"delay_sec", delay.Seconds(),
+		)
+
+		return nil, models.ErrRateLimited
+	}
+
+	if statusErr := checkStatus(resp); statusErr != nil {
+		return nil, statusErr
+	}
+
+	var data map[string]any
+	if decodeErr := json.Unmarshal(bodyBytes, &data); decodeErr != nil {
+		return nil, decodeErr
+	}
+
+	respData, ok := data["response"].(map[string]any)
+	if !ok || respData == nil {
+		return nil, models.ErrFieldMissing
+	}
+
+	return respData, nil
+}
+
 func getFloatVal(val any) float64 {
 	if val == nil {
 		return 0.0

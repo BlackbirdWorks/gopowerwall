@@ -1,9 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 
+	"github.com/blackbirdworks/gopowerwall/models"
 	"github.com/blackbirdworks/gopowerwall/pkgs/version"
+	"github.com/blackbirdworks/gopowerwall/powerwall"
+	"github.com/blackbirdworks/gopowerwall/powerwall/tedapi"
 )
 
 // VersionCmd prints version information.
@@ -77,11 +81,69 @@ type TedapiCmd struct {
 
 	Password string `env:"PW_PASSWORD" help:"Customer password for v1r mode" name:"password"`
 
-	V1r bool `help:"Use v1r LAN TEDAPI mode" name:"v1r"`
+	RsaKeyPath string `env:"PW_RSA_KEY_PATH" help:"RSA private key PEM path [v1r]" name:"rsa_key_path"`
+
+	V1r     bool `help:"Use v1r LAN TEDAPI mode"                                                       name:"v1r"`
+	Network bool `help:"Fetch and print gateway network status (Wi-Fi, Ethernet, cellular), then exit" name:"network"`
+	Details bool `help:"With --network: include MAC, IPv4 settings and Wi-Fi SSID"                     name:"details"`
+}
+
+func renderNetworkStatus(status *models.NetworkStatus) string {
+	if status == nil {
+		return "unavailable (no network status from gateway)"
+	}
+
+	b, err := json.MarshalIndent(status, "", "  ")
+	if err != nil {
+		return "unavailable (no network status from gateway)"
+	}
+
+	return string(b)
+}
+
+func (c *TedapiCmd) runNetwork(cmdCtx *Context) error {
+	host := c.Host
+	if host == "" {
+		host = tedapi.DefaultGWIP
+	}
+	opts := []powerwall.Option{
+		powerwall.WithHost(host),
+		powerwall.WithGwPwd(c.GwPwd),
+		powerwall.WithCloudMode(false),
+	}
+	if c.Password != "" {
+		opts = append(opts, powerwall.WithPassword(c.Password))
+	}
+	if c.V1r && c.RsaKeyPath != "" {
+		opts = append(opts, powerwall.WithRSAKeyPath(c.RsaKeyPath))
+	}
+
+	pw, err := powerwall.New(cmdCtx.Context, opts...)
+	if pw == nil {
+		return err
+	}
+	defer func() { _ = pw.Close(cmdCtx.Context) }()
+
+	status, netErr := pw.NetworkStatus(cmdCtx.Context, c.Details, true)
+	if netErr != nil {
+		status = nil
+	}
+
+	w := cmdCtx.Output()
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, " - Network Status:")
+	fmt.Fprintln(w, renderNetworkStatus(status))
+	fmt.Fprintln(w)
+
+	return nil
 }
 
 // Run executes the tedapi command.
 func (c *TedapiCmd) Run(cmdCtx *Context) error {
+	if c.Network {
+		return c.runNetwork(cmdCtx)
+	}
+
 	w := cmdCtx.Output()
 	fmt.Fprintf(w, "gopowerwall [%s] - TEDAPI Test\n\n", version.Version)
 	fmt.Fprintf(w, "Connecting to gateway %s...\n", c.Host)

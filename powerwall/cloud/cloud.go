@@ -60,17 +60,18 @@ const (
 
 // Client implements the Tesla Cloud Owner API backend.
 type Client struct {
-	lastRecovery time.Time
-	cache        *cache.ResponseCache
-	client       *http.Client
-	tokenData    map[string]any
-	pollAPIMap   map[string]func(ctx context.Context, force, recursive, raw bool) (any, error)
-	postAPIMap   map[string]func(ctx context.Context, payload any, din string, recursive, raw bool) (any, error)
-	email        string
-	siteID       string
-	authPath     string
-	timeout      time.Duration
-	mu           sync.Mutex
+	lastRecovery       time.Time
+	cache              *cache.ResponseCache
+	client             *http.Client
+	tokenData          map[string]any
+	pollAPIMap         map[string]func(ctx context.Context, force, recursive, raw bool) (any, error)
+	postAPIMap         map[string]func(ctx context.Context, payload any, din string, recursive, raw bool) (any, error)
+	calendarHistorySem chan struct{}
+	email              string
+	siteID             string
+	authPath           string
+	timeout            time.Duration
+	mu                 sync.Mutex
 }
 
 // PyPowerwallCloud is an alias for Client.
@@ -83,11 +84,12 @@ type productsResponse struct {
 // New creates a new Client backend.
 func New(email string, cacheTTL, timeout time.Duration, siteID, authPath string) *Client {
 	c := &Client{
-		email:    email,
-		siteID:   siteID,
-		authPath: authPath,
-		timeout:  timeout,
-		cache:    cache.NewResponseCache(cacheTTL),
+		email:              email,
+		siteID:             siteID,
+		authPath:           authPath,
+		timeout:            timeout,
+		cache:              cache.NewResponseCache(cacheTTL),
+		calendarHistorySem: make(chan struct{}, 1),
 		client: &http.Client{
 			Timeout: timeout,
 		},
@@ -492,11 +494,19 @@ func (c *Client) fetchSiteJSON(
 }
 
 func (c *Client) retryStaleSite(ctx context.Context, newURL string) *http.Response {
+	return c.retryStaleSiteWithClient(ctx, c.client, newURL)
+}
+
+func (c *Client) retryStaleSiteWithClient(
+	ctx context.Context,
+	httpClient *http.Client,
+	newURL string,
+) *http.Response {
 	retryReq, retryErr := http.NewRequestWithContext(ctx, http.MethodGet, newURL, nil)
 	if retryErr != nil {
 		return nil
 	}
-	retryResp, doErr := c.client.Do(retryReq)
+	retryResp, doErr := httpClient.Do(retryReq)
 	if doErr != nil {
 		return nil
 	}
@@ -1161,6 +1171,130 @@ func (c *Client) GetSiteConfig(ctx context.Context, force ...bool) (any, error) 
 	}
 
 	return c.getSiteConfig(ctx, f)
+}
+
+func (c *Client) acquireCalendarHistoryLock(ctx context.Context, wait time.Duration) (func(), error) {
+	c.mu.Lock()
+	if c.calendarHistorySem == nil {
+		c.calendarHistorySem = make(chan struct{}, 1)
+	}
+	sem := c.calendarHistorySem
+	c.mu.Unlock()
+
+	if wait <= 0 {
+		select {
+		case sem <- struct{}{}:
+			return func() { <-sem }, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-timer.C:
+		logger.Load(ctx).DebugContext(ctx, "cloud: timeout waiting for CALENDAR_HISTORY_DATA lock")
+
+		return nil, models.ErrTimeout
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// GetCalendarHistory fetches site energy history (calendar_history) from Tesla
+// Cloud. Always a live request (never cached), serialized per backend instance,
+// with an optional per-call timeout override via query.Timeout.
+func (c *Client) GetCalendarHistory(
+	ctx context.Context,
+	query models.CalendarHistoryQuery,
+) (map[string]any, error) {
+	c.mu.Lock()
+	siteID := c.siteID
+	baseClient := c.client
+	defaultTimeout := c.timeout
+	c.mu.Unlock()
+
+	if siteID == "" || baseClient == nil {
+		return nil, models.ErrNoClient
+	}
+
+	wait := defaultTimeout
+	if query.Timeout > 0 {
+		wait = query.Timeout
+	}
+	release, lockErr := c.acquireCalendarHistoryLock(ctx, wait)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer release()
+
+	encoded := oauthclient.EncodeHistoryQuery(query)
+	httpClient := oauthclient.ClientWithTimeout(baseClient, query.Timeout)
+	data, err := c.fetchCalendarHistoryJSON(ctx, httpClient, siteID, encoded)
+	if err != nil {
+		return nil, err
+	}
+
+	respData, ok := data["response"].(map[string]any)
+	if !ok || respData == nil {
+		return nil, models.ErrFieldMissing
+	}
+
+	return respData, nil
+}
+
+func (c *Client) fetchCalendarHistoryJSON(
+	ctx context.Context,
+	httpClient *http.Client,
+	siteID, encodedQuery string,
+) (map[string]any, error) {
+	endpoint := buildCalendarHistoryURL(siteID, encodedQuery)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode == http.StatusNotFound && c.recoverStaleSite(ctx) {
+		c.mu.Lock()
+		recoveredSiteID := c.siteID
+		c.mu.Unlock()
+
+		newURL := buildCalendarHistoryURL(recoveredSiteID, encodedQuery)
+		if retryResp := c.retryStaleSiteWithClient(ctx, httpClient, newURL); retryResp != nil {
+			defer func() { _ = retryResp.Body.Close() }()
+			resp = retryResp
+		}
+	}
+
+	if statusErr := checkStatus(resp); statusErr != nil {
+		return nil, statusErr
+	}
+
+	var data map[string]any
+	if decodeErr := json.NewDecoder(resp.Body).Decode(&data); decodeErr != nil {
+		return nil, decodeErr
+	}
+
+	return data, nil
+}
+
+func buildCalendarHistoryURL(siteID, encodedQuery string) string {
+	endpoint := fmt.Sprintf("%s/api/1/energy_sites/%s/calendar_history", TeslaOwnerURL, siteID)
+	if encodedQuery != "" {
+		endpoint += "?" + encodedQuery
+	}
+
+	return endpoint
 }
 
 func getFloat(val any) float64 {

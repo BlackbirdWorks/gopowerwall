@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Build                = "t115"
+	Build                = "t117"
 	MaxPostBody          = 4096
 	URIStatsMax          = 100
 	defaultServerTimeout = 5 * time.Second

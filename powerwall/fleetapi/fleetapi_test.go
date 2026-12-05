@@ -1815,3 +1815,161 @@ func TestFleetAPIForceHTTP11(t *testing.T) {
 		})
 	}
 }
+
+func TestFleetAPICalendarHistory(t *testing.T) {
+	t.Parallel()
+
+	type testCase struct {
+		handler http.HandlerFunc
+		call    func(t *testing.T, f *fleetapi.Client, hits *atomic.Int32)
+		name    string
+		timeout time.Duration
+	}
+
+	for _, tc := range []testCase{
+		{
+			name:    "GetCalendarHistory encodes query params and bypasses cache",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				assert.Equal(t, "/api/1/energy_sites/"+testSiteID+"/calendar_history", r.URL.Path)
+				assert.Equal(t, "energy", q.Get("kind"))
+				assert.Equal(t, "lifetime", q.Get("period"))
+				assert.Equal(t, "America/Los_Angeles", q.Get("time_zone"))
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"response": map[string]any{"serial_number": "FA-123"},
+				})
+			},
+			call: func(t *testing.T, f *fleetapi.Client, hits *atomic.Int32) {
+				t.Helper()
+				query := models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "lifetime",
+					TimeZone: "America/Los_Angeles",
+				}
+				res1, err := f.GetCalendarHistory(t.Context(), query)
+				require.NoError(t, err)
+				assert.Equal(t, "FA-123", res1["serial_number"])
+
+				res2, err := f.GetCalendarHistory(t.Context(), query)
+				require.NoError(t, err)
+				assert.Equal(t, "FA-123", res2["serial_number"])
+				assert.Equal(t, int32(2), hits.Load())
+			},
+		},
+		{
+			name:    "GetHistory defaults empty historyType to history",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/1/energy_sites/"+testSiteID+"/history", r.URL.Path)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"response": map[string]any{"kind": "power"},
+				})
+			},
+			call: func(t *testing.T, f *fleetapi.Client, _ *atomic.Int32) {
+				t.Helper()
+				res, err := f.GetHistory(t.Context(), "", models.CalendarHistoryQuery{Kind: "power"})
+				require.NoError(t, err)
+				assert.Equal(t, "power", res["kind"])
+			},
+		},
+		{
+			name:    "per-call timeout longer than connection timeout succeeds",
+			timeout: 50 * time.Millisecond,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				time.Sleep(120 * time.Millisecond)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"response": map[string]any{"ok": true},
+				})
+			},
+			call: func(t *testing.T, f *fleetapi.Client, _ *atomic.Int32) {
+				t.Helper()
+				res, err := f.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "lifetime",
+					Timeout:  time.Second,
+				})
+				require.NoError(t, err)
+				assert.Equal(t, true, res["ok"])
+			},
+		},
+		{
+			name:    "per-call timeout shorter than connection timeout times out",
+			timeout: 2 * time.Second,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				time.Sleep(200 * time.Millisecond)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"response": map[string]any{"ok": true},
+				})
+			},
+			call: func(t *testing.T, f *fleetapi.Client, _ *atomic.Int32) {
+				t.Helper()
+				_, err := f.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{
+					Kind:     "energy",
+					Duration: "day",
+					Timeout:  30 * time.Millisecond,
+				})
+				require.Error(t, err)
+			},
+		},
+		{
+			name:    "429 rate limit arms backoff and returns ErrRateLimited",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", "15")
+				w.WriteHeader(http.StatusTooManyRequests)
+			},
+			call: func(t *testing.T, f *fleetapi.Client, hits *atomic.Int32) {
+				t.Helper()
+				_, err := f.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, err, models.ErrRateLimited)
+				assert.Positive(t, f.RateBackoffRemaining())
+
+				_, secondErr := f.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, secondErr, models.ErrRateLimited)
+				assert.Equal(t, int32(1), hits.Load())
+			},
+		},
+		{
+			name:    "missing response field returns ErrFieldMissing",
+			timeout: testTimeout,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"other": 1})
+			},
+			call: func(t *testing.T, f *fleetapi.Client, _ *atomic.Int32) {
+				t.Helper()
+				_, err := f.GetCalendarHistory(t.Context(), models.CalendarHistoryQuery{Kind: "energy"})
+				require.ErrorIs(t, err, models.ErrFieldMissing)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				tc.handler(w, r)
+			})
+
+			dir := t.TempDir()
+			cfg := map[string]any{
+				"client_id":     "cid-test",
+				"access_token":  "tok-1",
+				"refresh_token": "ref-1",
+				"expires_at":    time.Now().Add(time.Hour).Unix(),
+				"site_id":       testSiteID,
+				"fleet_api_url": srv.URL,
+			}
+			b, err := json.Marshal(cfg)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, fleetapi.ConfigFile), b, 0o600))
+
+			f := fleetapi.New(testEmail, testCacheTTL, tc.timeout, "", dir)
+			require.NoError(t, f.Authenticate(t.Context()))
+			t.Cleanup(func() { _ = f.Close(t.Context()) })
+
+			tc.call(t, f, &hits)
+		})
+	}
+}

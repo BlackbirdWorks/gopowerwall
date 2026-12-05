@@ -69,6 +69,15 @@ const (
 	IslandModeOffGrid = 6
 
 	statusCodeUnimplemented = 12
+
+	authNotVerifiedPhrase = "authorization not verified"
+	plainTextMaxLen       = 512
+	asciiPrintMin         = 32
+	asciiPrintMax         = 127
+	asciiTab              = 9
+	asciiLF               = 10
+	asciiCR               = 13
+	previewMaxBytes       = 200
 )
 
 // ErrNoDin is returned when a signed v1r request is attempted without a known DIN.
@@ -399,17 +408,150 @@ func (v *TEDAPIv1r) PostV1r(ctx context.Context, envelopeBytes []byte, din strin
 		return nil, fmt.Errorf("v1r unmarshal response error: %w", unmarshalErr)
 	}
 
-	if status := respMsg.GetSignedMessageStatus(); status != nil &&
-		status.GetMessageFault() != combined.MessageFault_E_MESSAGEFAULT_ERROR_NONE {
-		fault := status.GetMessageFault()
-		if fault == combined.MessageFault_E_MESSAGEFAULT_ERROR_UNKNOWN_KEY_ID {
-			return nil, fmt.Errorf("%w: key fingerprint %s", models.ErrUnknownKeyID, v.KeyFingerprint)
-		}
+	return v.checkV1rResponse(ctx, respBytes, &respMsg)
+}
 
-		return nil, fmt.Errorf("%w: %s (%d)", models.ErrMessageFault, fault.String(), fault)
+// IsRequestFault reports whether fault is a request-level fault (busy, timeout,
+// invalid/unsupported command, decoding, internal, or bad parameter) where the
+// gateway answered and refused a single request, as opposed to a key, signature,
+// or clock fault affecting all signed requests.
+func IsRequestFault(fault combined.MessageFault_E) bool {
+	switch fault {
+	case combined.MessageFault_E_MESSAGEFAULT_ERROR_BUSY,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_TIMEOUT,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_INVALID_COMMAND,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_DECODING,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_INTERNAL,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_BAD_PARAMETER,
+		combined.MessageFault_E_MESSAGEFAULT_ERROR_REMOTE_SERVICE_REQUEST_NOT_SUPPORTED:
+		return true
+	default:
+		return false
+	}
+}
+
+func plainText(payload []byte) (string, bool) {
+	if len(payload) == 0 || len(payload) > plainTextMaxLen {
+		return "", false
+	}
+	for _, b := range payload {
+		if (b < asciiPrintMin || b >= asciiPrintMax) && b != asciiTab && b != asciiLF && b != asciiCR {
+			return "", false
+		}
 	}
 
-	return respMsg.GetProtobufMessageAsBytes(), nil
+	return strings.TrimSpace(string(payload)), true
+}
+
+func envelopePreview(respMsg *combined.RoutableMessage) string {
+	if respMsg == nil {
+		return "(unavailable)"
+	}
+	size := len(respMsg.GetProtobufMessageAsBytes())
+	envelope := proto.CloneOf(respMsg)
+	envelope.Payload = nil
+	b, err := proto.Marshal(envelope)
+	if err != nil {
+		return "(unavailable)"
+	}
+	limit := min(len(b), previewMaxBytes)
+	preview := hex.EncodeToString(b[:limit])
+	if size > 0 {
+		return fmt.Sprintf("%s (inner payload: %d bytes, not shown)", preview, size)
+	}
+
+	return preview
+}
+
+func (v *TEDAPIv1r) handleV1rMessageFault(
+	ctx context.Context,
+	respBytes []byte,
+	respMsg *combined.RoutableMessage,
+	fault combined.MessageFault_E,
+) error {
+	if fault == combined.MessageFault_E_MESSAGEFAULT_ERROR_UNKNOWN_KEY_ID {
+		logger.Load(ctx).WarnContext(
+			ctx,
+			"v1r RSA key is not recognized by gateway (UNKNOWN_KEY_ID)",
+			"key_fingerprint", v.KeyFingerprint,
+			"response_bytes", len(respBytes),
+			"envelope_preview", envelopePreview(respMsg),
+		)
+
+		return fmt.Errorf("%w: key fingerprint %s", models.ErrUnknownKeyID, v.KeyFingerprint)
+	}
+	if !IsRequestFault(fault) {
+		logger.Load(ctx).ErrorContext(ctx, "v1r response fault", "fault", fault.String())
+
+		return fmt.Errorf("%w: %s (%d)", models.ErrMessageFault, fault.String(), fault)
+	}
+	if fault == combined.MessageFault_E_MESSAGEFAULT_ERROR_TIMEOUT {
+		logger.Load(ctx).DebugContext(
+			ctx,
+			"v1r response fault (sub-device may not be routable via v1r)",
+			"fault", fault.String(),
+		)
+	} else {
+		logger.Load(ctx).ErrorContext(ctx, "v1r response fault", "fault", fault.String())
+	}
+
+	return fmt.Errorf(
+		"%w (%w): %s (%d)",
+		models.ErrMessageFault,
+		models.ErrRequestFault,
+		fault.String(),
+		fault,
+	)
+}
+
+func (v *TEDAPIv1r) checkV1rResponse(
+	ctx context.Context,
+	respBytes []byte,
+	respMsg *combined.RoutableMessage,
+) ([]byte, error) {
+	status := respMsg.GetSignedMessageStatus()
+	if status != nil && status.GetMessageFault() != combined.MessageFault_E_MESSAGEFAULT_ERROR_NONE {
+		return nil, v.handleV1rMessageFault(ctx, respBytes, respMsg, status.GetMessageFault())
+	}
+
+	inner := respMsg.GetProtobufMessageAsBytes()
+	if err := checkAuthNotVerified(ctx, respBytes, respMsg, inner); err != nil {
+		return nil, err
+	}
+
+	return inner, nil
+}
+
+func checkAuthNotVerified(
+	ctx context.Context,
+	respBytes []byte,
+	respMsg *combined.RoutableMessage,
+	inner []byte,
+) error {
+	innerText, isText := plainText(inner)
+	innerMatched := isText && strings.Contains(strings.ToLower(innerText), authNotVerifiedPhrase)
+
+	outside := proto.CloneOf(respMsg)
+	outside.Payload = nil
+	outsideBytes, _ := proto.Marshal(outside)
+	outsideMatched := bytes.Contains(bytes.ToLower(outsideBytes), []byte(authNotVerifiedPhrase))
+
+	if !innerMatched && !outsideMatched {
+		return nil
+	}
+
+	preview := envelopePreview(respMsg)
+	if isText {
+		preview = innerText
+	}
+	logger.Load(ctx).WarnContext(
+		ctx,
+		"v1r RSA key is registered but not yet verified by gateway (PENDING_VERIFICATION)",
+		"response_bytes", len(respBytes),
+		"preview", preview,
+	)
+
+	return fmt.Errorf("%w: %w", models.ErrLogin, models.ErrAuthNotVerified)
 }
 
 // doPost issues a single signed POST of wireBytes to url.
