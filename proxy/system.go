@@ -93,6 +93,11 @@ func (s *Server) handleCoreAPIRoutes(ctx context.Context, w http.ResponseWriter,
 
 func (s *Server) handleSystemManagementRoutes(ctx context.Context, w http.ResponseWriter, reqPath string) bool {
 	switch reqPath {
+	case "/event":
+		s.handleEvent(ctx, w, reqPath)
+
+		return true
+
 	case "/stats":
 		s.handleStats(ctx, w)
 
