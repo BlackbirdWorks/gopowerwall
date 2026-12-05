@@ -24,6 +24,8 @@ type eventCache struct {
 	at   time.Time
 	body []byte
 	mu   sync.Mutex
+	// inferred is the sticky state of the inferred backup event.
+	inferred bool
 }
 
 // liveStatus is the part of Tesla's energy_site live_status payload that
@@ -34,6 +36,7 @@ type liveStatus struct {
 		BatteryPower    *float64 `json:"battery_power"`
 		GridPower       *float64 `json:"grid_power"`
 		SolarPower      *float64 `json:"solar_power"`
+		PercentCharged  *float64 `json:"percentage_charged"`
 	} `json:"response"`
 }
 
@@ -78,10 +81,13 @@ func (s *Server) eventBody(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(models.DeriveEvent(sig))
+	sig.PreviouslyInferred = s.event.inferred
+	ev := models.DeriveEvent(sig)
+	body, err := json.Marshal(ev)
 	if err != nil {
 		return nil, err
 	}
+	s.event.inferred = ev.Inferred
 	s.event.body, s.event.at = body, time.Now()
 
 	return body, nil
@@ -119,6 +125,7 @@ func (s *Server) eventSignals(ctx context.Context) (models.EventSignals, error) 
 		sig.BatteryPowerW = ls.Response.BatteryPower
 		sig.GridPowerW = ls.Response.GridPower
 		sig.SolarPowerW = ls.Response.SolarPower
+		sig.SOEPercent = ls.Response.PercentCharged
 		readOK = true
 	}
 

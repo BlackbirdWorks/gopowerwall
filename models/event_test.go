@@ -136,3 +136,118 @@ func TestEventLiveStatusFixtureShape(t *testing.T) {
 	assert.False(t, ls.Response.StormModeActive)
 	assert.InDelta(t, -10009, ls.Response.BatteryPower, 0.5)
 }
+
+type sample struct {
+	mode    string
+	want    models.EventKind
+	battery float64
+	grid    float64
+	solar   float64
+	soe     float64
+	storm   bool
+	wantInf bool
+}
+
+func TestDeriveEventInferenceSequences(t *testing.T) {
+	t.Parallel()
+
+	const sc = "self_consumption"
+
+	for _, tc := range []struct {
+		name  string
+		steps []sample
+	}{
+		{"live shape: enter and stay", []sample{
+			{sc, models.EventKindBackup, -10009, 14800, 519, 53.5, false, true},
+			{sc, models.EventKindBackup, -10009, 14800, 519, 54, false, true},
+		}},
+		{"stays through a dip, leaves when charging stops", []sample{
+			{sc, models.EventKindBackup, -9000, 9000, 0, 50, false, true},
+			{sc, models.EventKindBackup, -1200, 1300, 0, 51, false, true},
+			{sc, models.EventKindBackup, -400, 500, 0, 51, false, true},
+			{sc, models.EventKindNone, -100, 200, 0, 52, false, false},
+		}},
+		{"a dip below the entry threshold does not enter", []sample{
+			{sc, models.EventKindNone, -600, 700, 0, 50, false, false},
+		}},
+		{"leaves at full when charging ends", []sample{
+			{sc, models.EventKindBackup, -5000, 5000, 0, 99, false, true},
+			{sc, models.EventKindNone, 0, 0, 0, 100, false, false},
+		}},
+		{"re-entry needs the entry threshold again", []sample{
+			{sc, models.EventKindBackup, -9000, 9000, 0, 50, false, true},
+			{sc, models.EventKindNone, -100, 200, 0, 50, false, false},
+			{sc, models.EventKindNone, -500, 600, 0, 50, false, false},
+		}},
+		{"never in autonomous mode", []sample{
+			{"autonomous", models.EventKindNone, -9000, 9000, 0, 50, false, false},
+		}},
+		{"never with unknown mode", []sample{
+			{"", models.EventKindNone, -9000, 9000, 0, 50, false, false},
+		}},
+		{"never near reserve", []sample{
+			{sc, models.EventKindNone, -9000, 9000, 0, 21, false, false},
+			{sc, models.EventKindNone, -9000, 9000, 0, 22, false, false},
+		}},
+		{"leaves when soe falls to reserve", []sample{
+			{sc, models.EventKindBackup, -9000, 9000, 0, 50, false, true},
+			{sc, models.EventKindNone, -9000, 9000, 0, 21, false, false},
+		}},
+		{"solar charging is not an event", []sample{
+			{sc, models.EventKindNone, -4000, 0, 6000, 50, false, false},
+			{sc, models.EventKindNone, -4000, -100, 3500, 50, false, false},
+		}},
+		{"storm flag wins and is not inferred", []sample{
+			{sc, models.EventKindBackup, -9000, 9000, 0, 50, false, true},
+			{sc, models.EventKindStormWatch, -9000, 9000, 0, 50, true, false},
+			{sc, models.EventKindBackup, -9000, 9000, 0, 50, false, true},
+		}},
+		{"explicit backup mode is not inferred", []sample{
+			{"backup", models.EventKindBackup, -9000, 9000, 0, 50, false, false},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			prev := false
+			for i, st := range tc.steps {
+				reserve := 20.0
+				ev := models.DeriveEvent(models.EventSignals{
+					Source: "cloud", RealMode: st.mode, StormModeActive: &st.storm,
+					BatteryPowerW: &st.battery, GridPowerW: &st.grid, SolarPowerW: &st.solar,
+					SOEPercent: &st.soe, ReservePercent: &reserve, PreviouslyInferred: prev,
+				})
+				assert.Equal(t, st.want, ev.Kind, "step %d", i)
+				assert.Equal(t, st.wantInf, ev.Inferred, "step %d", i)
+				assert.Equal(t, st.want != models.EventKindNone, ev.Active, "step %d", i)
+				assert.Equal(t, &reserve, ev.ReservePercent, "step %d", i)
+				assert.Nil(t, ev.EndsAt)
+				prev = ev.Inferred
+			}
+		})
+	}
+}
+
+func TestDeriveEventUnknownSignalDoesNotInfer(t *testing.T) {
+	t.Parallel()
+
+	for name, drop := range map[string]func(*models.EventSignals){
+		"no soe":     func(s *models.EventSignals) { s.SOEPercent = nil },
+		"no reserve": func(s *models.EventSignals) { s.ReservePercent = nil },
+		"no storm":   func(s *models.EventSignals) { s.StormModeActive = nil },
+		"no battery": func(s *models.EventSignals) { s.BatteryPowerW = nil },
+		"no grid":    func(s *models.EventSignals) { s.GridPowerW = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			sig := models.EventSignals{
+				Source: "cloud", RealMode: "self_consumption", StormModeActive: new(false),
+				BatteryPowerW: new(-9000.0), GridPowerW: new(9000.0), SOEPercent: new(50.0), ReservePercent: new(20.0),
+			}
+			require.True(t, models.DeriveEvent(sig).Active)
+			drop(&sig)
+			assert.False(t, models.DeriveEvent(sig).Active)
+		})
+	}
+}
