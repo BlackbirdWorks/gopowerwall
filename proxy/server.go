@@ -154,6 +154,7 @@ type Server struct {
 	routeGroup    singleflight.Group
 	streamGroup   singleflight.Group
 	stream        *streamHub
+	event         eventCache
 	baseCtx       context.Context //nolint:containedctx // parent of the shared stream poller
 	fetched       map[string]time.Time
 	Health        *ConnectionHealth

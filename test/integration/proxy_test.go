@@ -409,3 +409,22 @@ func TestProxyCSVRoutes(t *testing.T) {
 		assert.True(t, strings.HasPrefix(string(body), "Grid,Home,Solar,Battery,BatteryLevel"))
 	})
 }
+
+// TestProxyEventNeedsCloudOrTEDAPI checks /event against a local-mode
+// gateway: with no storm-watch or backup-event signal available the proxy
+// reports an error document, never a fabricated "none". A successful
+// response needs the Tesla cloud or TEDAPI, which the simulator does not
+// provide; those paths are covered by models.ResolveEvent unit tests.
+func TestProxyEventNeedsCloudOrTEDAPI(t *testing.T) {
+	t.Parallel()
+
+	sim := startSimulator(t)
+	ts := newProxyServer(t, sim)
+
+	status, body := getBody(t, ts, "/event")
+	require.Equal(t, http.StatusNotImplemented, status, "body=%s", body)
+	var out map[string]string
+	require.NoError(t, json.Unmarshal(body, &out))
+	assert.NotEmpty(t, out["error"])
+	assert.NotContains(t, out, "kind")
+}

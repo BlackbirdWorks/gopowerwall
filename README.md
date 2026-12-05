@@ -170,11 +170,44 @@ proxy
 The proxy listens on `0.0.0.0:8675` by default and serves the same route surface as
 pypowerwall's proxy (`/aggregates`, `/soe`, `/vitals`, `/strings`, `/csv`, `/csv/v2`,
 `/pod`, `/freq`, `/temps/pw`, `/alerts/pw`, `/stats`, `/health`, `/version`, `/help`,
-control endpoints under `/control/*`, a gopowerwall-specific `/pw/*` facade, and a proxied
+`/event` (storm-watch / backup event status, see below), control endpoints under `/control/*`, a gopowerwall-specific `/pw/*` facade, and a proxied
 copy of the gateway's own allow-listed `/api/*` routes) plus the embedded web UI at `/`.
 See [docs/architecture/README.md](docs/architecture/README.md) for how requests are routed
 and [MISSING.md](MISSING.md) for the routes that are not yet implemented (notably
 `/fans/pw`).
+
+### `GET /event`
+
+Reports whether a storm watch or backup event is in effect, as JSON:
+`{"active":true,"kind":"backup","source":"cloud","real_mode":"self_consumption","reserve_percent":20,"grid_charging":true,"inferred":true}`.
+`kind` is `storm_watch`, `backup` or `none`; `source` is `cloud`, `tedapi` or `fleetapi`;
+optional fields are omitted when unknown and times are UTC.
+
+- `storm_watch`: Tesla's `live_status` reports `storm_mode_active`.
+- `backup`, reported: TEDAPI reports a backup event (including a manual or scheduled
+  max-backup; TEDAPI gives no end time, so `ends_at` is omitted) or the operation mode is `backup`.
+- `backup`, `"inferred": true`: the Tesla cloud and FleetAPI do not expose a manual
+  max-charge event, so it is deduced. A Powerwall in `self_consumption` mode charges from the
+  grid only for Storm Watch, a manual backup event, or to climb back to the reserve. The event is
+  inferred when the mode is `self_consumption`, `storm_mode_active` is false, the battery charges
+  at least 1 kW and at least 1 kW above solar while the site imports from the grid, and the state
+  of energy is more than 2 points above the reserve. Once inferred it stays active while charging
+  stays 300 W above solar (so a brief dip does not clear it) and ends when charging stops or the
+  state of energy falls to the reserve. `reserve_percent` is the reported reserve, not a target,
+  and `ends_at` is never set. Limits: it is a heuristic; it cannot tell a manual event from other
+  grid charging in `self_consumption` (for example an export-rule or utility program that charges
+  from the grid), never fires in `autonomous` (time-based) or unknown modes, and lags the real
+  start and end by the cache and polling intervals.
+- Otherwise `active:false, kind:"none"`. `grid_charging` is a live-power heuristic on its own and
+  never makes an event active.
+
+Mode and reserve are read from `site_info`, not the proxy's defaulting `/api/operation` view. If a
+signal needed to rule an event out (site info, or the TEDAPI events when TEDAPI is enabled) cannot
+be read, the endpoint returns an error rather than `none`; a positive result from a signal that
+was read is still returned. A missing solar, battery, grid, SOE, reserve or mode value never infers.
+
+The result is cached for 30 seconds; an unavailable upstream returns `{"error": ...}` with HTTP
+504 (501 for a local-only connection), never `none`.
 
 All configuration is via environment variables (`PW_*`), matching pypowerwall:
 
