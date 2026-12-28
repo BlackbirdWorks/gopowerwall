@@ -13,3 +13,4 @@ trigger: always_on
  - All backend operations must have integration tests driven against a fake gateway
  - nolint and removeing rules are forbidden.
  -- the only exception to this rule is if no other fix is available.
+ - Documentation: `README.md` is for human readability and concise user-guide usage; put deeper architecture, protocol, reference tables, and agent notes in `ARCHITECTURE.md`.
